@@ -653,6 +653,47 @@ async def search_hybrid(
 
 
 @mcp.tool()
+async def get_episode(uuid: str) -> EpisodeResult | ErrorResponse:
+    """Fetch a single episode by UUID, including full content.
+
+    Args:
+        uuid: The episode UUID to fetch
+    """
+    global graphiti_service
+
+    if graphiti_service is None:
+        return ErrorResponse(error='Graphiti service not initialized')
+
+    if not uuid or not uuid.strip():
+        return ErrorResponse(error='uuid must be non-empty')
+
+    # Minimal UUID format sanity: 36 chars, 8-4-4-4-12 hex groups.
+    # Full RFC 4122 validation is the driver's job; we only catch obvious garbage.
+    import re
+    if not re.fullmatch(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', uuid):
+        return ErrorResponse(error='invalid UUID format')
+
+    try:
+        client = await graphiti_service.get_client()
+
+        from graphiti_core.nodes import EpisodicNode
+
+        episode = await EpisodicNode.get_by_uuid(client.driver, uuid)
+
+        if episode is None:
+            return ErrorResponse(error=f'Episode not found: {uuid}')
+
+        return format_episode_result(episode, include_body=True)
+    except Exception as e:
+        error_msg = str(e)
+        logger.error(f'Error getting episode {uuid}: {error_msg}')
+        # Distinguish "not found" from other errors when the driver raises
+        if 'not found' in error_msg.lower() or 'no such' in error_msg.lower():
+            return ErrorResponse(error=f'Episode not found: {uuid}')
+        return ErrorResponse(error=f'Error getting episode: {error_msg}')
+
+
+@mcp.tool()
 async def delete_entity_edge(uuid: str) -> SuccessResponse | ErrorResponse:
     """Delete an entity edge from the graph memory.
 
