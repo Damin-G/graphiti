@@ -23,9 +23,12 @@ from starlette.responses import JSONResponse
 
 from config.schema import GraphitiConfig, ServerConfig
 from models.response_types import (
+    CommunityResult,
+    EpisodeResult,
     EpisodeSearchResponse,
     ErrorResponse,
     FactSearchResponse,
+    HybridSearchResponse,
     NodeResult,
     NodeSearchResponse,
     StatusResponse,
@@ -33,7 +36,11 @@ from models.response_types import (
 )
 from services.factories import DatabaseDriverFactory, EmbedderFactory, LLMClientFactory
 from services.queue_service import QueueService
-from utils.formatting import format_fact_result
+from utils.formatting import (
+    format_community_result,
+    format_episode_result,
+    format_fact_result,
+)
 
 # Load .env file from mcp_server directory
 mcp_server_dir = Path(__file__).parent.parent
@@ -536,6 +543,113 @@ async def search_memory_facts(
         error_msg = str(e)
         logger.error(f'Error searching facts: {error_msg}')
         return ErrorResponse(error=f'Error searching facts: {error_msg}')
+
+
+@mcp.tool()
+async def search_hybrid(
+    query: str,
+    group_ids: list[str] | None = None,
+    max_nodes: int = 10,
+    max_edges: int = 10,
+    max_episodes: int = 10,
+    max_communities: int = 5,
+    include_episode_bodies: bool = False,
+) -> HybridSearchResponse | ErrorResponse:
+    """Unified hybrid search over nodes + edges + episodes + communities.
+
+    Uses COMBINED_HYBRID_SEARCH_RRF (BM25 + cosine similarity + RRF rerank).
+    Episodes returned as headers by default; pass include_episode_bodies=True
+    to include full `content`. Large episode bodies inflate response size
+    and may trigger tool-result spill — keep max_episodes tight when
+    requesting bodies.
+
+    Args:
+        query: The search query
+        group_ids: Optional list of group IDs to filter results
+        max_nodes: Maximum number of nodes to return (default: 10)
+        max_edges: Maximum number of edges/facts to return (default: 10)
+        max_episodes: Maximum number of episodes to return (default: 10)
+        max_communities: Maximum number of communities to return (default: 5)
+        include_episode_bodies: If True, populate each episode's `content`
+            field with the full raw body; if False (default), content is None.
+    """
+    global graphiti_service
+
+    if graphiti_service is None:
+        return ErrorResponse(error='Graphiti service not initialized')
+
+    if not query or not query.strip():
+        return ErrorResponse(error='query must be non-empty')
+
+    for param_name, value in [
+        ('max_nodes', max_nodes),
+        ('max_edges', max_edges),
+        ('max_episodes', max_episodes),
+        ('max_communities', max_communities),
+    ]:
+        if value <= 0:
+            return ErrorResponse(error=f'{param_name} must be a positive integer')
+
+    try:
+        client = await graphiti_service.get_client()
+
+        effective_group_ids = (
+            group_ids
+            if group_ids is not None
+            else [config.graphiti.group_id]
+            if config.graphiti.group_id
+            else []
+        )
+
+        from graphiti_core.search.search_config_recipes import COMBINED_HYBRID_SEARCH_RRF
+
+        # Clone the recipe and apply per-category limits
+        search_config = COMBINED_HYBRID_SEARCH_RRF.model_copy(deep=True)
+        search_config.limit = max(max_nodes, max_edges, max_episodes, max_communities)
+
+        results = await client.search_(
+            query=query,
+            config=search_config,
+            group_ids=effective_group_ids,
+        )
+
+        nodes = [
+            NodeResult(
+                uuid=n.uuid,
+                name=n.name,
+                labels=n.labels if n.labels else [],
+                created_at=n.created_at.isoformat() if n.created_at else None,
+                summary=n.summary,
+                group_id=n.group_id,
+                attributes={
+                    k: v for k, v in (n.attributes or {}).items() if 'embedding' not in k.lower()
+                },
+            )
+            for n in (results.nodes or [])[:max_nodes]
+        ]
+
+        edges = [format_fact_result(e) for e in (results.edges or [])[:max_edges]]
+
+        episodes = [
+            format_episode_result(ep, include_body=include_episode_bodies)
+            for ep in (results.episodes or [])[:max_episodes]
+        ]
+
+        communities = [
+            format_community_result(c) for c in (results.communities or [])[:max_communities]
+        ]
+
+        return HybridSearchResponse(
+            message='Hybrid search complete',
+            nodes=nodes,
+            edges=edges,
+            episodes=episodes,
+            communities=communities,
+        )
+    except Exception as e:
+        error_msg = str(e)
+        logger.error(f'Error during hybrid search: {error_msg}')
+        return ErrorResponse(error=f'Error during hybrid search: {error_msg}')
 
 
 @mcp.tool()
