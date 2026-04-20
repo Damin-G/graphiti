@@ -41,3 +41,29 @@ class EpisodeSearchResponse(TypedDict):
 class StatusResponse(TypedDict):
     status: str
     message: str
+
+
+class EpisodeResult(TypedDict):
+    uuid: str
+    name: str
+    source: str
+    source_description: str | None
+    created_at: str | None
+    valid_at: str | None
+    group_id: str
+    content: str | None  # None unless include_episode_bodies=True or via get_episode
+
+
+class CommunityResult(TypedDict):
+    uuid: str
+    name: str
+    summary: str | None
+    group_id: str
+
+
+class HybridSearchResponse(TypedDict):
+    message: str
+    nodes: list[NodeResult]
+    edges: list[dict[str, Any]]  # facts are dicts per format_fact_result
+    episodes: list[EpisodeResult]
+    communities: list[CommunityResult]
